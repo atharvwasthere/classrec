@@ -18,3 +18,11 @@ func SingleInstance(string, time.Duration) error { return nil }
 
 // HideConsole does nothing outside Windows.
 func HideConsole() {}
+
+// Usage is what classrec's own process holds; only Windows says.
+type Usage struct {
+	PrivateMB, Handles, GDIObjects, UserObjects int
+}
+
+// OwnUsage is unknown outside Windows.
+func OwnUsage() Usage { return Usage{} }

@@ -22,8 +22,8 @@ const (
 	updateEvery      = 24 * time.Hour
 )
 
-// errUpdated means a new classrec.exe is in place and passed its selftest. The agent has queued a
-// run of its scheduled task and exits; Task Scheduler starts that run, on the new exe, at once.
+// errUpdated means a new classrec.exe is in place and passed its selftest. The agent exits, and
+// its scheduled task's watchdog trigger starts the new exe within 2 minutes.
 var errUpdated = errors.New("updated to a new release; restarting")
 
 // updater replaces exe with the latest GitHub release when that is newer than version.

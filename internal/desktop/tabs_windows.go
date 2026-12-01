@@ -40,7 +40,10 @@ const (
 // com is a COM interface pointer.
 type com unsafe.Pointer
 
-// call invokes method slot of o's vtable and returns the HRESULT.
+// call invokes method slot of o's vtable and returns the HRESULT. Without uintptrescapes, an out
+// parameter left on the stack could move before Windows writes it, leaving a nil element to crash on.
+//
+//go:uintptrescapes
 func call(o com, slot int, args ...uintptr) uintptr {
 	vtable := *(**[32]uintptr)(o)
 	result, _, _ := syscall.SyscallN(vtable[slot], append([]uintptr{uintptr(o)}, args...)...)
@@ -53,12 +56,12 @@ func release(o com) {
 	}
 }
 
-// variant is an OLE VARIANT holding a 32-bit integer.
+// variant is an OLE VARIANT holding a 32-bit integer; Windows reads all 24 bytes of it on x64.
 type variant struct {
-	vt       uint16
-	_        [3]uint16
-	val      int32
-	_padding int32
+	vt  uint16
+	_   [3]uint16
+	val int32
+	_   [12]byte
 }
 
 // tabNames lists the names of the tabs in a browser window, or nil if UI Automation cannot say.

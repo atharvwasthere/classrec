@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -124,6 +126,60 @@ func (r *Recorder) RetryPending(ctx context.Context) (moved, still int) {
 	return moved, len(keep)
 }
 
+// FileOrphans files the recordings left in staging that no class claimed, as when the agent died
+// mid-class and OBS went on recording, in a "<date> <day> - Recovered" folder per day. Files
+// waiting in pending.json are left to RetryPending, and nothing is filed while OBS records into
+// staging.
+func (r *Recorder) FileOrphans(ctx context.Context) ([]Class, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active {
+		return nil, nil
+	}
+	if _, recording, err := r.leftover(ctx); recording || err != nil {
+		return nil, err
+	}
+	waiting := map[string]bool{}
+	for _, p := range readPending(r.staging()) {
+		waiting[p.Src] = true
+	}
+	byDay := map[string][]piece{}
+	entries, _ := os.ReadDir(r.staging())
+	for _, e := range entries {
+		path := filepath.Join(r.staging(), e.Name())
+		if e.IsDir() || !isRecording(e.Name()) || waiting[path] {
+			continue
+		}
+		start := recordingStart(e)
+		day := start.Format("2006-01-02")
+		byDay[day] = append(byDay[day], piece{path, start})
+	}
+	var classes []Class
+	var errs []error
+	for _, day := range slices.Sorted(maps.Keys(byDay)) {
+		pieces := byDay[day]
+		slices.SortStableFunc(pieces, func(a, b piece) int { return a.start.Compare(b.start) })
+		r.target, r.name, r.began, r.pieces = Target{}, recoveredTitle, pieces[0].start, pieces
+		class, err := r.file(ctx)
+		classes, errs = append(classes, class), append(errs, err)
+	}
+	r.pieces = nil
+	return classes, errors.Join(errs...)
+}
+
+// recordingStart is when OBS began a file: its name says, as the classrec profile names files
+// "<YYYY-MM-DD hh-mm-ss>.mkv"; failing that, when it was last written.
+func recordingStart(e os.DirEntry) time.Time {
+	name := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+	if t, err := time.ParseInLocation("2006-01-02 15-04-05", name, time.Local); err == nil {
+		return t
+	}
+	if info, err := e.Info(); err == nil {
+		return info.ModTime()
+	}
+	return time.Time{}
+}
+
 // move renames src to dst, or to "dst (2)" and so on if dst exists: it never overwrites and
 // never deletes. While OBS still holds the file the rename fails, so it retries for moveTimeout.
 func (r *Recorder) move(ctx context.Context, src, dst string) (string, error) {
@@ -197,7 +253,7 @@ func addPending(staging string, m pendingMove) error {
 func classFolderName(began time.Time, app detect.App, windowTitle string) string {
 	name := fmt.Sprintf("%s %s - %s", began.Format("2006-01-02"), began.Weekday(), sanitizeTitle(windowTitle))
 	if app == "" {
-		return name // a recording left running: which app it was is not known
+		return name // a recovered recording: which app it was is not known
 	}
 	return fmt.Sprintf("%s (%s)", name, app)
 }

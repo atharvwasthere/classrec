@@ -21,9 +21,13 @@ const (
 // currentUser is DOMAIN\name of the user running classrec.
 func currentUser() string { return os.Getenv("USERDOMAIN") + `\` + os.Getenv("USERNAME") }
 
-// taskXML is the scheduled task that starts the agent at the user's logon, as that user, only while they are
-// logged on; runs a queued start as soon as the running agent ends (how a self-update restarts
-// it); retries a start that fails; and never stops it for being on battery or running long.
+// watchdogEvery is how often Task Scheduler starts the agent if it is not running, so an agent
+// that crashed or updated itself is back within 2 minutes; a start while it runs is ignored.
+// Task Scheduler's own "restart on failure" never restarts an agent that ran and then died.
+const watchdogEvery = "PT2M"
+
+// taskXML is the scheduled task that runs the agent as the user, only while they are logged on:
+// at logon and every watchdogEvery after, never stopping it for being on battery or running long.
 func taskXML(exe, user string) string {
 	esc := func(s string) string {
 		var b strings.Builder
@@ -33,20 +37,22 @@ func taskXML(exe, user string) string {
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>classrec records online classes with OBS</Description></RegistrationInfo>
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>%[2]s</UserId></LogonTrigger></Triggers>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>%[2]s</UserId></LogonTrigger>
+    <TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>%[4]s</Interval></Repetition></TimeTrigger>
+  </Triggers>
   <Principals><Principal id="Author"><UserId>%[2]s</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
   <Settings>
-    <MultipleInstancesPolicy>Queue</MultipleInstancesPolicy>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
     <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
     <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
     <Enabled>true</Enabled>
   </Settings>
   <Actions Context="Author"><Exec><Command>%[1]s</Command><Arguments>agent --background</Arguments><WorkingDirectory>%[3]s</WorkingDirectory></Exec></Actions>
 </Task>
-`, esc(exe), esc(user), esc(filepath.Dir(exe)))
+`, esc(exe), esc(user), esc(filepath.Dir(exe)), watchdogEvery)
 }
 
 // registerTask creates or replaces the scheduled task for exe.
@@ -59,19 +65,39 @@ func registerTask(ctx context.Context, exe string) error {
 	return schtasks(ctx, "/Create", "/TN", taskName, "/XML", file, "/F")
 }
 
-// taskRunsAs returns the user the scheduled task runs as; an error if there is no task.
-func taskRunsAs(ctx context.Context) (string, error) {
+// registeredTask is what classrec reads back of its scheduled task.
+type registeredTask struct {
+	UserID   string `xml:"Principals>Principal>UserId"`
+	Watchdog string `xml:"Triggers>TimeTrigger>Repetition>Interval"`
+}
+
+// queryTask reads the scheduled task; an error if there is no task.
+func queryTask(ctx context.Context) (registeredTask, error) {
+	var task registeredTask
 	out, err := exec.CommandContext(ctx, "schtasks", "/Query", "/TN", taskName, "/XML").Output()
 	if err != nil {
-		return "", errors.New("no classrec scheduled task")
+		return task, errors.New("no classrec scheduled task")
 	}
-	var task struct {
-		UserID string `xml:"Principals>Principal>UserId"`
+	err = xml.Unmarshal(utf8XML(out), &task)
+	return task, err
+}
+
+// ensureWatchdog registers the task again if it predates the watchdog trigger: a self-update
+// replaces the exe, never the task. An uninstalled agent, or a dev build elsewhere, is left alone.
+func ensureWatchdog(ctx context.Context, logf func(string, ...any)) {
+	exe, err := os.Executable()
+	if err != nil || !strings.EqualFold(filepath.Dir(exe), installDir) {
+		return
 	}
-	if err := xml.Unmarshal(utf8XML(out), &task); err != nil {
-		return "", err
+	task, err := queryTask(ctx)
+	if err != nil || task.Watchdog == watchdogEvery {
+		return
 	}
-	return task.UserID, nil
+	if err := registerTask(ctx, exe); err != nil {
+		logf("could not make the scheduled task restart a stopped agent: %v", err)
+		return
+	}
+	logf("the scheduled task now starts the agent again within 2 minutes if it stops")
 }
 
 func schtasks(ctx context.Context, args ...string) error {

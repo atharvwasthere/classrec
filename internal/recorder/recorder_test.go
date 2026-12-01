@@ -365,7 +365,7 @@ func TestLeftoverRecordingIsFiledAtTheNextStart(t *testing.T) {
 	h.begin(meet)
 	restarted := New(h.rec.cfg) // the agent was killed mid-class and started again
 	class, ok, err := restarted.StopLeftover(ctx)
-	if err != nil || !ok || len(class.Files) != 1 || !strings.Contains(filepath.Base(class.Dir), leftoverTitle) {
+	if err != nil || !ok || len(class.Files) != 1 || !strings.Contains(filepath.Base(class.Dir), recoveredTitle) {
 		t.Fatalf("class %+v, ok %v, err %v", class, ok, err)
 	}
 	if h.fake.State().Recording {
@@ -396,5 +396,60 @@ func TestOlderClassFoldersAreStillRead(t *testing.T) {
 	info, err := ReadPieces(dir)
 	if !IsClassFolder(dir) || err != nil || len(info.Pieces) != 1 || info.Pieces[0].File != "part-01.mkv" {
 		t.Fatalf("old folder: class folder %v, %+v, %v", IsClassFolder(dir), info, err)
+	}
+}
+
+// Promise: when the agent dies mid-class and starts again while the class is on, the recording
+// OBS kept making goes on as that class and is filed whole, not split or restarted.
+func TestClassGoesOnAfterTheAgentRestarts(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, 1920, 1080)
+	h.begin(meet)
+	restarted := New(h.rec.cfg)
+	if going, err := restarted.LeftoverRecording(ctx); !going || err != nil {
+		t.Fatalf("leftover recording not seen: %v, %v", going, err)
+	}
+	if err := restarted.Begin(ctx, meet); err != nil {
+		t.Fatal(err)
+	}
+	class, err := restarted.End(ctx)
+	if err != nil || len(class.Files) != 1 || h.fake.State().Recording || len(h.staging()) != 0 {
+		t.Fatalf("class %+v, err %v, staging %v", class, err, h.staging())
+	}
+	if read(t, class.Files[0]) != "fake mkv recording-1.mkv" {
+		t.Error("the class was not filed from the recording OBS kept making")
+	}
+}
+
+// Promise: recordings left in staging that no class claimed are filed in a "<date> <day> -
+// Recovered" folder per day; a file waiting to be moved, and the file OBS is recording, stay.
+func TestRecordingsLeftInStagingAreFiledAsRecovered(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, 1920, 1080)
+	h.begin(meet) // OBS records into staging, as for an agent that just died
+	staging := h.rec.staging()
+	for _, name := range []string{"2026-11-27 22-44-46.mkv", "2026-11-27 22-36-42.mkv", "2026-12-01 19-36-30.mkv", "held.mkv"} {
+		os.WriteFile(filepath.Join(staging, name), []byte(name), 0o644)
+	}
+	writePending(staging, []pendingMove{{Src: filepath.Join(staging, "held.mkv"), Dst: filepath.Join(h.root, "x", "held.mkv")}})
+	if classes, err := New(h.rec.cfg).FileOrphans(ctx); len(classes) != 0 || err != nil {
+		t.Fatalf("filed %v while OBS records into staging: %v", classes, err)
+	}
+
+	h.end()
+	classes, err := New(h.rec.cfg).FileOrphans(ctx)
+	if err != nil || len(classes) != 2 {
+		t.Fatalf("classes %+v, err %v", classes, err)
+	}
+	nov := classes[0]
+	if filepath.Base(nov.Dir) != "2026-11-27 Friday - Recovered" || len(nov.Files) != 2 ||
+		read(t, nov.Files[0]) != "2026-11-27 22-36-42.mkv" || read(t, nov.Files[1]) != "2026-11-27 22-44-46.mkv" {
+		t.Errorf("27 Nov: %+v", nov)
+	}
+	if filepath.Base(classes[1].Dir) != "2026-12-01 Tuesday - Recovered" || len(classes[1].Files) != 1 {
+		t.Errorf("1 Dec: %+v", classes[1])
+	}
+	if got := h.staging(); len(got) != 1 || got[0] != "held.mkv" {
+		t.Errorf("staging left with %v", got)
 	}
 }

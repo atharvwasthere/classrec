@@ -202,6 +202,12 @@ func (m *Machine) Phase() Phase { return m.phase }
 // Class is the app and meeting window of the class being started or recorded.
 func (m *Machine) Class() (App, string) { return m.app, m.title }
 
+// Resume puts the machine straight into Recording for a class that is already being recorded, as
+// when the agent starts again mid-class; it then ends as any class does.
+func (m *Machine) Resume(app App, title string) {
+	m.phase, m.since, m.app, m.title = Recording, time.Time{}, app, title
+}
+
 // Step advances the machine with one observation and returns a start or stop event, if any.
 func (m *Machine) Step(t time.Time, o Observation) *Event {
 	switch m.phase {
@@ -217,7 +223,7 @@ func (m *Machine) Step(t time.Time, o Observation) *Event {
 }
 
 func (m *Machine) stepIdle(t time.Time, o Observation) *Event {
-	app, title, found := startSignal(o)
+	app, title, found := o.Class()
 	if !found {
 		return nil
 	}
@@ -229,7 +235,7 @@ func (m *Machine) stepIdle(t time.Time, o Observation) *Event {
 }
 
 func (m *Machine) stepCandidate(t time.Time, o Observation) *Event {
-	if _, _, found := startSignal(o); !found {
+	if _, _, found := o.Class(); !found {
 		m.reset()
 		return nil
 	}
@@ -281,8 +287,8 @@ func (m *Machine) classStillOn(o Observation) bool {
 	return o.Meeting[m.app] != ""
 }
 
-// startSignal is the first app, in Apps order, whose call they are in.
-func startSignal(o Observation) (app App, title string, found bool) {
+// Class is the first app, in Apps order, whose call they are in.
+func (o Observation) Class() (app App, title string, found bool) {
 	for _, spec := range Apps {
 		if title := o.Meeting[spec.App]; title != "" {
 			return spec.App, title, true

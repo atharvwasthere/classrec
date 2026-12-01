@@ -15,7 +15,7 @@ How it decides a class is on, what it records and what the card's warnings mean 
 | What | Where |
 |---|---|
 | Agent, ffmpeg, ffprobe, `.env` (Sarvam key), `.obs-password`, `settings.json` | `C:\classrec\` |
-| Agent logs (two weeks), detect logs, selftest reports | `C:\classrec\logs\` |
+| Agent logs (two weeks; an "alive" line every 5 minutes), detect logs, crash logs, selftest reports | `C:\classrec\logs\` |
 | Classes: `<class>.mkv` (`<class> - part 1.mkv`, `- part 2.mkv`… after an OBS restart), `Recording log.txt`, `Recording parts.json`, `transcript\` | `<recordings folder>\<class>\` |
 | Recordings in progress, and pieces OBS still held at the end of a class | `…\Class Recordings\_staging\` (`pending.json` lists the held ones; they are filed at the next start) |
 | Reports for remote debugging | `<recordings folder>\_reports\` |
@@ -47,8 +47,8 @@ recordings or transcripts.
 4. **The laptop updates itself within a day.** Once a day, when no class is on, the agent fetches
    the latest release, checks its sha256, keeps the running exe as `classrec.prev.exe`, and runs
    the new exe's selftest. If the selftest fails it puts the old exe back (the new one stays as
-   `classrec.bad.exe`); if it passes, the agent queues a fresh run of its scheduled task and exits,
-   and Task Scheduler starts it again on the new exe straight away. The update shows in `logs\agent-<date>.log` ("updated from … to …").
+   `classrec.bad.exe`); if it passes, the agent exits and its scheduled task starts it again on the
+   new exe within 2 minutes. The update shows in `logs\agent-<date>.log` ("updated from … to …").
 
 ## Roll back by hand
 
@@ -65,9 +65,17 @@ Start-ScheduledTask classrec
 It will update again the next day, so also publish a fixed release (or delete the bad release on
 GitHub so "latest" is the good one).
 
-`Stop-ScheduledTask` kills the agent outright. If it was recording, OBS goes on recording into
-`_staging`; the agent stops that recording and files it as *Recording left running* when it starts
-again.
+`Stop-ScheduledTask` kills the agent outright, and the task starts it again within 2 minutes; to keep
+it stopped, `Disable-ScheduledTask classrec` (and `Enable-ScheduledTask classrec` after).
+
+## When the agent dies
+
+The scheduled task starts the agent every 2 minutes if it is not running, so a crashed agent is back
+within 2 minutes. If OBS went on recording and the class is still on, the agent carries on with that
+recording as the same class, without asking again; if the class has ended, it stops the recording and
+files it as *Recovered*. Recordings left in `_staging` that no class claimed are filed as
+`<date> <day> - Recovered`, one folder per day. What Go printed as the agent crashed is in
+`logs\crash-<date>.log`, below the line naming that start of the agent.
 
 ## Switch to mode full (transcripts)
 

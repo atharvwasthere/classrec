@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,23 @@ func (l *agentLog) printf(format string, a ...any) {
 		if f != nil {
 			_, _ = f.WriteString(line) // a log that cannot be written must not stop the recording
 		}
+	}
+}
+
+// captureCrashes copies what Go prints when the agent crashes into logs\crash-<date>.log, below a
+// line naming this start of the agent: started from Task Scheduler the agent has no console, so
+// without it a crash leaves no trace (seen 2026-12-01).
+func (l *agentLog) captureCrashes() {
+	path := filepath.Join(l.dir, "crash-"+time.Now().Format("2006-01-02")+".log")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		l.printf("crashes will not be logged: %v", err)
+		return
+	}
+	defer f.Close() // SetCrashOutput keeps its own copy of the handle
+	fmt.Fprintf(f, "%s agent %s started, process %d\n", time.Now().Format("2006-01-02 15:04:05"), version, os.Getpid())
+	if err := debug.SetCrashOutput(f, debug.CrashOptions{}); err != nil {
+		l.printf("crashes will not be logged: %v", err)
 	}
 }
 
@@ -114,9 +132,11 @@ func pruneLogs(dir string, now time.Time) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		name := strings.TrimSuffix(strings.TrimSuffix(e.Name(), ".log"), ".jsonl")
-		day, found := strings.CutPrefix(name, "agent-")
-		if !found {
-			day, found = strings.CutPrefix(name, "detect-")
+		day, found := "", false
+		for _, prefix := range []string{"agent-", "detect-", "crash-"} {
+			if day, found = strings.CutPrefix(name, prefix); found {
+				break
+			}
 		}
 		t, err := time.ParseInLocation("2006-01-02", day, time.Local)
 		if found && name != e.Name() && err == nil && now.Sub(t) > keepLogsFor {

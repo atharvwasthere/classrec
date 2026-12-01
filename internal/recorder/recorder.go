@@ -168,35 +168,55 @@ func (r *Recorder) Tick(ctx context.Context) error {
 	return r.startPiece(ctx)
 }
 
-// leftoverTitle names the class folder of a recording an earlier run left going.
-const leftoverTitle = "Recording left running"
+// recoveredTitle names the class folder of recordings no class claimed: one an earlier run left
+// going, or files it left in staging.
+const recoveredTitle = "Recovered"
 
-// StopLeftover stops a recording that an earlier run of the agent left going when it was killed
-// mid-class, and files it as a class of its own, so OBS does not record into staging for ever
-// (seen 2026-11-27). It leaves alone a recording into any other folder: someone using OBS by hand.
-// ok is false when there was nothing to stop.
-func (r *Recorder) StopLeftover(ctx context.Context) (class Class, ok bool, err error) {
+// LeftoverRecording reports whether OBS is recording into staging while no class is being
+// recorded, as when an earlier run of the agent died mid-class. A recording into any other folder
+// is someone using OBS by hand.
+func (r *Recorder) LeftoverRecording(ctx context.Context) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	_, ok, err := r.leftover(ctx)
+	return ok, err
+}
+
+// leftover is LeftoverRecording with the lock held, and OBS's status of that recording.
+func (r *Recorder) leftover(ctx context.Context) (obs.RecordStatus, bool, error) {
 	if r.active || !r.cfg.OBSRunning() {
-		return Class{}, false, nil
+		return obs.RecordStatus{}, false, nil
 	}
 	if err := r.connect(ctx, false); err != nil {
-		return Class{}, false, err
+		return obs.RecordStatus{}, false, err
 	}
 	status, err := r.client.RecordStatus(ctx)
 	if err != nil || !status.Active {
-		return Class{}, false, err
+		return status, false, err
 	}
-	if dir, err := r.client.RecordDirectory(ctx); err != nil || !samePath(dir, r.staging()) {
-		return Class{}, false, err // recording somewhere else: not ours
+	dir, err := r.client.RecordDirectory(ctx)
+	if err != nil || !samePath(dir, r.staging()) {
+		return status, false, err
+	}
+	return status, true, nil
+}
+
+// StopLeftover stops a recording that an earlier run of the agent left going when it was killed
+// mid-class, and files it as a class of its own, so OBS does not record into staging for ever
+// (seen 2026-11-27). ok is false when there was nothing to stop.
+func (r *Recorder) StopLeftover(ctx context.Context) (class Class, ok bool, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	status, ok, err := r.leftover(ctx)
+	if !ok {
+		return Class{}, false, err
 	}
 	path, err := r.stop(ctx)
 	if path == "" {
 		return Class{}, false, err
 	}
 	r.began = r.cfg.Now().Add(-time.Duration(status.DurationMS) * time.Millisecond)
-	r.target, r.name = Target{}, leftoverTitle
+	r.target, r.name = Target{}, recoveredTitle
 	r.pieces, r.seen = []piece{{path, r.began}}, map[string]bool{path: true}
 	class, err = r.file(ctx)
 	r.pieces = nil

@@ -165,3 +165,19 @@ func TestNewMachineIsIdle(t *testing.T) {
 		t.Fatalf("phase %q, want %q", p, Idle)
 	}
 }
+
+// Promise: a class resumed after the agent restarts ends like any other, 10 s after they leave,
+// without being started again.
+func TestResumedClassEndsLikeAnyOther(t *testing.T) {
+	m := NewMachine(DefaultConfig)
+	m.Resume(Meet, "Meet")
+	var events []Event
+	for i, o := range []Observation{seen(map[App]string{Meet: "Meet"}), seen(nil), seen(nil), seen(nil)} {
+		if e := m.Step(at(10*i), o); e != nil {
+			events = append(events, *e)
+		}
+	}
+	if want := []Event{{"stop", at(20), Meet, "Meet"}}; !reflect.DeepEqual(events, want) {
+		t.Errorf("got %+v, want %+v", events, want)
+	}
+}

@@ -141,14 +141,14 @@ func checkKeepAwake(context.Context) (string, error) {
 }
 
 func checkTask(ctx context.Context) (string, error) {
-	owner, err := taskRunsAs(ctx)
+	task, err := queryTask(ctx)
 	if err != nil {
 		return "", err
 	}
-	if !isCurrentUser(owner) {
-		return owner, errors.New("the task runs as someone else")
+	if !isCurrentUser(task.UserID) {
+		return task.UserID, errors.New("the task runs as someone else")
 	}
-	return owner, nil
+	return task.UserID, nil
 }
 
 // isCurrentUser reports whether a task's UserId is the current user. Task Scheduler reports it as

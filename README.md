@@ -15,7 +15,8 @@ in its own folder with only the class window and its sound.
   or system sounds.
 - **Warns on the card** when the recording has no sound or picture, is stuttering, or the laptop is
   on battery.
-- **Survives crashes**: if OBS stops mid-class it is restarted and the class continues in a second part.
+- **Survives crashes**: if OBS stops mid-class it is restarted and the class continues in a second
+  part; if classrec itself stops, it is back within 2 minutes and carries on with the class.
 - **Updates itself** from GitHub Releases between classes, verifies each update and rolls back a bad one.
 - **Optional transcripts** — the default mode only records and never calls Sarvam.
 

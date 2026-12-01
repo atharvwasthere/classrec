@@ -5,6 +5,30 @@ this file, so every version is listed here before it is tagged.
 
 ## [Unreleased]
 
+## [v0.1.13] - 2026-12-01
+
+### Fixed
+- **A likely cause of the agent dying during a Meet class** (seen 2026-12-01, with no trace left).
+  Reading Edge's tab names passed Windows the address of values on Go's stack, which Go may move
+  mid-call; Windows could then write the answer to the old place and leave the agent to crash on an
+  empty value. The values now stay put, and the condition passed to Windows is the full 24 bytes it
+  reads. The new crash log will show whether anything else was at work.
+
+### Added
+- **A stopped agent is back within 2 minutes.** The scheduled task now also starts the agent every
+  2 minutes if it is not running; Task Scheduler's "restart on failure" never restarted an agent that
+  ran and then died. A task registered by an older version gets the new trigger when the agent starts.
+- **A class carries on after the agent restarts.** If OBS is still recording the class and the class
+  is still on, the agent records on as the same class without showing "Record this class" again.
+- **Recordings left in `_staging` are filed** as `<date> <day> - Recovered`, one folder per day, when
+  the agent starts and after each class. A recording an earlier run left going after its class
+  ended is filed as *Recovered* too (was *Recording left running*).
+- **Crashes are logged** to `logs\crash-<date>.log`, and the agent log says every 5 minutes that the
+  agent is alive, with its memory, handle and GDI/USER object counts.
+
+### Changed
+- After a self-update the agent is started again by the 2-minute trigger, no longer by a queued run.
+
 ## [v0.1.12] - 2026-11-28
 
 ### Changed

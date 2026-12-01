@@ -56,6 +56,8 @@ func runRecordLoop(ctx context.Context, opts recordOptions) error {
 		return err
 	}
 	defer log.close()
+	log.captureCrashes()
+	ensureWatchdog(ctx, log.printf)
 	rec, err := newRecorder(opts.Root, opts.OBSURL, log.printf)
 	if err != nil {
 		return err
@@ -69,11 +71,7 @@ func runRecordLoop(ctx context.Context, opts recordOptions) error {
 	if moved, still := rec.RetryPending(ctx); moved+still > 0 {
 		log.printf("files left in staging by an earlier run: %d filed, %d still stuck", moved, still)
 	}
-	if class, ok, err := rec.StopLeftover(ctx); ok {
-		log.printf("an earlier run left obs recording; stopped it and filed it in %s (%d file(s), %d left in staging)", class.Dir, len(class.Files), class.Pending)
-	} else if err != nil {
-		log.printf("checking for a recording an earlier run left going: %v", err)
-	}
+	a.recoverLeftovers(ctx)
 
 	updates, err := newUpdater(log.printf)
 	if err != nil {
@@ -82,8 +80,13 @@ func runRecordLoop(ctx context.Context, opts recordOptions) error {
 	lastUpdateCheck := time.Now().Add(-updateEvery + 10*time.Minute) // first look 10 min after start
 	tick := time.NewTicker(opts.Interval)
 	defer tick.Stop()
+	lastHeartbeat := time.Now()
 	for {
 		a.step(ctx)
+		if time.Since(lastHeartbeat) >= heartbeatEvery {
+			lastHeartbeat = time.Now()
+			logHeartbeat(log.printf)
+		}
 		if a.machine.Phase() == detect.Idle && time.Since(lastUpdateCheck) >= updateEvery {
 			lastUpdateCheck = time.Now()
 			if a.update(ctx, updates) {
@@ -104,18 +107,22 @@ func runRecordLoop(ctx context.Context, opts recordOptions) error {
 	}
 }
 
-// update installs a newer release, if there is one, and queues a run of the scheduled task behind
-// this one, so the agent starts again on the new exe as soon as it exits. It reports whether to exit.
+// heartbeatEvery is how often the agent logs that it is alive and what it holds, so a log that
+// stops says when it died, and a climbing count shows a leak.
+const heartbeatEvery = 5 * time.Minute
+
+func logHeartbeat(logf func(string, ...any)) {
+	u := desktop.OwnUsage()
+	logf("alive: %d goroutines, %d MB private memory, %d handles, %d GDI and %d USER objects",
+		runtime.NumGoroutine(), u.PrivateMB, u.Handles, u.GDIObjects, u.UserObjects)
+}
+
+// update installs a newer release, if there is one, and reports whether to exit: the scheduled
+// task's watchdog trigger starts the agent again on the new exe within 2 minutes.
 func (a *agent) update(ctx context.Context, updates *updater) bool {
 	updated, err := updates.update(ctx)
 	if err != nil {
 		a.log.printf("update check: %v", err)
-		return false
-	}
-	if updated {
-		if err := schtasks(ctx, "/Run", "/TN", taskName); err != nil {
-			a.log.printf("could not queue the restart; the agent starts again at next logon: %v", err)
-		}
 	}
 	return updated
 }
@@ -148,14 +155,55 @@ func (a *agent) step(ctx context.Context) {
 		// They asked to record it, or a start failed earlier: (re)try, naming the class after its window
 		// now. At detection Meet may still be in its lobby, titled only "Meet".
 		app, title := a.machine.Class()
-		target := recorder.Target{App: app, Title: title}
-		if now, class := classWindow(app, observed, sample); now != "" {
-			target.Title, target.Class = now, class
-		}
-		a.beginClass(ctx, target)
+		a.beginClass(ctx, classTarget(app, title, observed, sample))
 	case a.machine.Phase() == detect.Recording || a.machine.Phase() == detect.Ending:
 		app, _ := a.machine.Class() // not asked to record: the card shows only while the meeting window does
 		a.showOffer(app, observed.Meeting[app] != "")
+	}
+}
+
+// recoverLeftovers deals with what an earlier run left when it died (seen 2026-11-27 and
+// 2026-12-01): a recording OBS is still making goes on as the class, without asking again, if the
+// class is still on, or else is stopped and filed; recordings left in staging are filed too.
+func (a *agent) recoverLeftovers(ctx context.Context) {
+	if a.resumeClass(ctx) {
+		return
+	}
+	if class, ok, err := a.rec.StopLeftover(ctx); ok {
+		a.log.printf("an earlier run left obs recording; stopped it and filed it in %s (%d file(s), %d left in staging)", class.Dir, len(class.Files), class.Pending)
+	} else if err != nil {
+		a.log.printf("checking for a recording an earlier run left going: %v", err)
+	}
+	a.fileOrphans(ctx)
+}
+
+// resumeClass carries on recording the class an earlier run was recording when it died, if OBS is
+// still recording it and the class is still on. It reports whether it did.
+func (a *agent) resumeClass(ctx context.Context) bool {
+	if going, err := a.rec.LeftoverRecording(ctx); err != nil || !going {
+		return false
+	}
+	sample := desktop.Snapshot(time.Now())
+	observed := detect.Classify(sample)
+	app, title, on := observed.Class()
+	if !on {
+		return false
+	}
+	a.log.printf("an earlier run left obs recording %s %q; recording on as the same class", app, title)
+	a.machine.Resume(app, title)
+	a.wanted.Store(true)
+	a.beginClass(ctx, classTarget(app, title, observed, sample))
+	return true
+}
+
+// fileOrphans files recordings left in staging that no class claimed.
+func (a *agent) fileOrphans(ctx context.Context) {
+	classes, err := a.rec.FileOrphans(ctx)
+	for _, class := range classes {
+		a.log.printf("recordings an earlier run left in staging filed in %s: %d file(s), %d left in staging", class.Dir, len(class.Files), class.Pending)
+	}
+	if err != nil {
+		a.log.printf("filing recordings left in staging: %v", err)
 	}
 }
 
@@ -228,6 +276,7 @@ func (a *agent) endClass(ctx context.Context) {
 	}
 	a.log.printf("class filed in %s: %d file(s), %d left in staging; mode %s", class.Dir, len(class.Files), class.Pending, a.opts.Mode.Mode)
 	a.log.endClass()
+	a.fileOrphans(ctx) // pieces from before a crash the class carried on from
 	if class.Dir != "" {
 		moveIfPresent(classFile(a.opts.Root, recorder.LogFile), filepath.Join(class.Dir, recorder.LogFile), a.log.printf)
 		copyToReports(a.opts.Root, filepath.Join(class.Dir, recorder.LogFile), "class "+filepath.Base(class.Dir)+".log")
@@ -317,6 +366,16 @@ func newRecorder(root, url string, logf func(string, ...any)) (*recorder.Recorde
 		SilenceDB:  silenceDB(),
 		Log:        logf,
 	}), nil
+}
+
+// classTarget is what to record for the class: the app, named after its window now, or after the
+// window it was detected in while it has none.
+func classTarget(app detect.App, title string, observed detect.Observation, sample detect.Sample) recorder.Target {
+	target := recorder.Target{App: app, Title: title}
+	if now, class := classWindow(app, observed, sample); now != "" {
+		target.Title, target.Class = now, class
+	}
+	return target
 }
 
 // classWindow is the window to capture now: the app's meeting window, or, when Edge shows another

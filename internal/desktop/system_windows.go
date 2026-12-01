@@ -12,6 +12,9 @@ var (
 	kernel32                    = windows.NewLazySystemDLL("kernel32.dll")
 	procGetSystemPowerStatus    = kernel32.NewProc("GetSystemPowerStatus")
 	procSetThreadExecutionState = kernel32.NewProc("SetThreadExecutionState")
+	procGetProcessHandleCount   = kernel32.NewProc("GetProcessHandleCount")
+	procGetProcessMemoryInfo    = kernel32.NewProc("K32GetProcessMemoryInfo")
+	procGetGuiResources         = user32.NewProc("GetGuiResources")
 )
 
 // OnBattery reports whether the laptop is running on battery; false if Windows will not say.
@@ -70,3 +73,28 @@ func SingleInstance(name string, wait time.Duration) error {
 
 // HideConsole detaches from the console window, so an agent started at logon runs out of sight.
 func HideConsole() { kernel32.NewProc("FreeConsole").Call() }
+
+// Usage is what classrec's own process holds: a count that keeps climbing is a leak building up
+// to a crash.
+type Usage struct {
+	PrivateMB, Handles, GDIObjects, UserObjects int
+}
+
+// OwnUsage reads Usage for this process; a count Windows will not give is 0.
+func OwnUsage() Usage {
+	process := uintptr(windows.CurrentProcess())
+	var handles uint32
+	procGetProcessHandleCount.Call(process, uintptr(unsafe.Pointer(&handles)))
+	const gdiObjects, userObjects = 0, 1
+	gdi, _, _ := procGetGuiResources.Call(process, gdiObjects)
+	user, _, _ := procGetGuiResources.Call(process, userObjects)
+	var memory struct { // PROCESS_MEMORY_COUNTERS
+		Size, PageFaults                                 uint32
+		PeakWorkingSet, WorkingSet                       uintptr
+		PeakPagedPool, PagedPool, PeakNonPaged, NonPaged uintptr
+		Private, PeakPrivate                             uintptr
+	}
+	memory.Size = uint32(unsafe.Sizeof(memory))
+	procGetProcessMemoryInfo.Call(process, uintptr(unsafe.Pointer(&memory)), uintptr(memory.Size))
+	return Usage{PrivateMB: int(memory.Private >> 20), Handles: int(handles), GDIObjects: int(gdi), UserObjects: int(user)}
+}
